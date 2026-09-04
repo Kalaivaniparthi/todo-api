@@ -1,28 +1,77 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import Optional
+import os
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from dotenv import load_dotenv
 
 # ============================================
-# 1. CREATE THE APP
+# 1. LOAD ENVIRONMENT VARIABLES
+# ============================================
+load_dotenv()
+DATABASE_URL = os.getenv("DATABASE_URL")
+
+# ============================================
+# 2. CREATE THE APP
 # ============================================
 app = FastAPI(
     title="Task API",
-    description="A simple To-Do List CRUD API",
+    description="A CRUD API with PostgreSQL and Docker",
     version="1.0.0"
 )
 
 # ============================================
-# 2. IN-MEMORY "DATABASE"
+# 3. DATABASE SETUP (PostgreSQL)
 # ============================================
-tasks = [
-    {"id": 1, "title": "Learn FastAPI", "done": False},
-    {"id": 2, "title": "Build a CRUD API", "done": False},
-    {"id": 3, "title": "Deploy to GitHub", "done": True}
-]
-next_id = 4
+
+def get_db_connection():
+    """Creates a connection to PostgreSQL using the URL from .env"""
+    conn = psycopg2.connect(DATABASE_URL)
+    return conn
+
+def init_database():
+    """Creates the tasks table if it doesn't exist, inserts example tasks if empty"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    
+    # Create table (Postgres syntax uses SERIAL for auto-increment)
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS tasks (
+            id SERIAL PRIMARY KEY,
+            title TEXT NOT NULL,
+            done INTEGER NOT NULL DEFAULT 0
+        )
+    ''')
+    conn.commit()
+    
+    # Check if table is empty
+    cur.execute("SELECT COUNT(*) FROM tasks")
+    count = cur.fetchone()[0]
+    
+    # Insert examples only if empty
+    if count == 0:
+        example_tasks = [
+            ("Learn FastAPI", 0),
+            ("Build a CRUD API", 0),
+            ("Deploy with Docker", 1)
+        ]
+        cur.executemany(
+            "INSERT INTO tasks (title, done) VALUES (%s, %s)",
+            example_tasks
+        )
+        conn.commit()
+        print("✅ Example tasks inserted successfully!")
+    
+    cur.close()
+    conn.close()
+    print("✅ Database initialized successfully!")
+
+# Initialize the database when the app starts
+init_database()
 
 # ============================================
-# 3. DATA MODELS (for validation)
+# 4. DATA MODELS (Validation)
 # ============================================
 class TaskCreate(BaseModel):
     title: str
@@ -32,25 +81,30 @@ class TaskUpdate(BaseModel):
     done: Optional[bool] = None
 
 # ============================================
-# 4. HELPER FUNCTIONS
+# 5. HELPER FUNCTIONS (FIND TASK)
 # ============================================
 def find_task(task_id: int):
-    for task in tasks:
-        if task["id"] == task_id:
-            return task
-    return None
+    """Fetch a single task by ID"""
+    conn = get_db_connection()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur.execute("SELECT * FROM tasks WHERE id = %s", (task_id,))
+    task = cur.fetchone()
+    cur.close()
+    conn.close()
+    return task
 
 # ============================================
-# 5. ENDPOINTS
+# 6. ENDPOINTS (THE WAITER - UNCHANGED!)
 # ============================================
 
-# GET / - API information
+# GET / - API info
 @app.get("/", summary="API info")
 def root():
     return {
         "name": "Task API",
         "version": "1.0",
-        "endpoints": ["/tasks"]
+        "endpoints": ["/tasks"],
+        "database": "PostgreSQL (Docker)"
     }
 
 # GET /health - Health check
@@ -61,7 +115,13 @@ def health():
 # GET /tasks - List all tasks
 @app.get("/tasks", summary="List all tasks")
 def get_tasks():
-    return tasks
+    conn = get_db_connection()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur.execute("SELECT * FROM tasks")
+    tasks = cur.fetchall()
+    cur.close()
+    conn.close()
+    return tasks  # RealDictCursor already returns dicts
 
 # GET /tasks/{task_id} - Get one task
 @app.get("/tasks/{task_id}", summary="Get one task")
@@ -74,20 +134,27 @@ def get_task(task_id: int):
 # POST /tasks - Create a new task
 @app.post("/tasks", status_code=201, summary="Create a new task")
 def create_task(task_data: TaskCreate):
-    global next_id
-    
-    # Validate input
+    # Validate
     if not task_data.title or task_data.title.strip() == "":
         raise HTTPException(status_code=400, detail="Title is required and cannot be empty")
     
-    # Create the task
-    new_task = {
-        "id": next_id,
-        "title": task_data.title.strip(),
-        "done": False
-    }
-    tasks.append(new_task)
-    next_id += 1
+    conn = get_db_connection()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    
+    # Insert and RETURN the ID
+    cur.execute(
+        "INSERT INTO tasks (title, done) VALUES (%s, %s) RETURNING id",
+        (task_data.title.strip(), 0)
+    )
+    new_id = cur.fetchone()["id"]
+    conn.commit()
+    
+    # Fetch the new task
+    cur.execute("SELECT * FROM tasks WHERE id = %s", (new_id,))
+    new_task = cur.fetchone()
+    
+    cur.close()
+    conn.close()
     return new_task
 
 # PUT /tasks/{task_id} - Update a task
@@ -97,23 +164,46 @@ def update_task(task_id: int, task_data: TaskUpdate):
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
     
+    updates = []
+    values = []
+    
     if task_data.title is not None:
         if not task_data.title or task_data.title.strip() == "":
             raise HTTPException(status_code=400, detail="Title cannot be empty")
-        task["title"] = task_data.title.strip()
+        updates.append("title = %s")
+        values.append(task_data.title.strip())
     
     if task_data.done is not None:
-        task["done"] = task_data.done
+        updates.append("done = %s")
+        values.append(1 if task_data.done else 0)
     
-    return task
+    if not updates:
+        return task
+    
+    values.append(task_id)
+    query = f"UPDATE tasks SET {', '.join(updates)} WHERE id = %s"
+    
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute(query, values)
+    conn.commit()
+    cur.close()
+    conn.close()
+    
+    return find_task(task_id)
 
 # DELETE /tasks/{task_id} - Delete a task
 @app.delete("/tasks/{task_id}", status_code=204, summary="Delete a task")
 def delete_task(task_id: int):
-    global tasks
     task = find_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
     
-    tasks = [t for t in tasks if t["id"] != task_id]
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM tasks WHERE id = %s", (task_id,))
+    conn.commit()
+    cur.close()
+    conn.close()
+    
     return None
