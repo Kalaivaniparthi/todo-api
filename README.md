@@ -265,17 +265,18 @@ Three example tasks are seeded only if the table is empty.
 
 ## Screenshots
 
-### Stack Starting
 
-*(Add screenshot of docker compose up --build output)*
+<img width="640" height="251" alt="Screenshot 2026-09-26 215040" src="https://github.com/user-attachments/assets/f07f3fbd-12e6-4532-888e-594e9706ec6a" />
+
 
 ### Persistence Proof
 
-*(Add screenshot showing task id=4 surviving docker compose down + docker compose up)*
+<img width="578" height="287" alt="Screenshot 2026-09-26 215505" src="https://github.com/user-attachments/assets/1d2dc2b2-8d1a-4553-b3c8-1a8125695308" />
+
 
 ### Swagger UI
+<img width="638" height="295" alt="Screenshot 2026-09-26 215552" src="https://github.com/user-attachments/assets/5667a6e8-c760-4441-ac05-f20d32e9e901" />
 
-*(Add screenshot of http://localhost:8000/docs)*
 
 ---
 
